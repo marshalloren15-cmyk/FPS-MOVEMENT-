@@ -1,0 +1,470 @@
+using System;
+using UnityEngine;
+using UnityEngine.UI;
+
+public class PlayerMovement : MonoBehaviour
+{
+    [Header("References")]
+    public Transform playerCam;
+    public Transform orientation;
+    private Rigidbody rb;
+    private Camera cam;
+    private CapsuleCollider playerCollider;
+
+    [Header("Mouse Look")]
+    private float xRotation;
+    private float yRotation;
+    private float sensitivity = 50f;
+    public float sensMultiplier = 1f;
+
+    [Header("Movement & Sprinting")]
+    public float moveSpeed = 4500f;
+    public float maxSpeed = 20f;
+    public float sprintSpeed = 6500f;
+    public float sprintMaxSpeed = 30f;
+    public bool grounded;
+    public LayerMask whatIsGround;
+
+    [Header("Crouching & Sliding")]
+    public float crouchSpeed = 2500f;
+    public float crouchMaxSpeed = 10f;
+    public float slideForce = 400f;
+    public float slideCounterMovement = 0.2f;
+    private bool isSliding;
+    private float defaultColliderHeight;
+    private Vector3 defaultColliderCenter;
+    private Vector3 defaultCamPos;
+
+    [Header("Wallrunning")]
+    public LayerMask whatIsWall;
+    public float wallrunForce = 4500f;
+    public float maxWallSpeed = 25f;
+    public float wallCheckDistance = 0.8f;
+    public float wallJumpUpForce = 550f;
+    public float wallJumpSideForce = 650f;
+    public float wallrunCameraTilt = 15f;
+    public float tiltSpeed = 10f;
+    private bool isWallRight, isWallLeft, isWallRunning;
+    private RaycastHit rightWallHit, leftWallHit;
+    private float currentTilt;
+    private float wallJumpCooldown;
+
+    [Header("Camera FOV")]
+    public float normalFOV = 60f;
+    public float sprintFOV = 75f;
+    public float wallrunFOV = 80f;
+    public float fovSpeed = 10f;
+
+    [Header("Stamina")]
+    public Slider staminaBar;
+    public float maxStamina = 100f;
+    public float staminaDrainRate = 25f;
+    public float staminaRegenRate = 25f;
+    public float regenDelay = 1.0f;
+    public float fadeSpeed = 5f;
+    private float currentStamina;
+    private float regenTimer;
+    private bool exhausted;
+    private CanvasGroup staminaCanvasGroup;
+
+    [Header("Physics & Jumping")]
+    public float counterMovement = 0.175f;
+    private float threshold = 0.01f;
+    public float maxSlopeAngle = 35f;
+    private bool readyToJump = true;
+    private float jumpCooldown = 0.25f;
+    public float jumpForce = 550f;
+
+    private float x, y;
+    private bool jumping, sprinting, crouching;
+    private Vector3 normalVector = Vector3.up;
+    private bool cancellingGrounded;
+
+    void Awake()
+    {
+        rb = GetComponent<Rigidbody>();
+
+        // Finds the CapsuleCollider whether it is on Player OR on the child Capsule object
+        playerCollider = GetComponentInChildren<CapsuleCollider>();
+        if (playerCollider != null)
+        {
+            defaultColliderHeight = playerCollider.height;
+            defaultColliderCenter = playerCollider.center;
+        }
+
+        if (playerCam != null)
+        {
+            cam = playerCam.GetComponentInChildren<Camera>();
+            defaultCamPos = playerCam.localPosition;
+        }
+
+        if (staminaBar != null)
+        {
+            staminaCanvasGroup = staminaBar.GetComponent<CanvasGroup>();
+            if (staminaCanvasGroup == null)
+                staminaCanvasGroup = staminaBar.gameObject.AddComponent<CanvasGroup>();
+
+            staminaBar.gameObject.SetActive(false);
+        }
+    }
+
+    void Start()
+    {
+        currentStamina = maxStamina;
+
+        if (staminaBar != null)
+        {
+            staminaBar.gameObject.SetActive(true);
+            staminaBar.maxValue = maxStamina;
+            staminaBar.value = currentStamina;
+            staminaCanvasGroup.alpha = 0f;
+        }
+
+        Cursor.lockState = CursorLockMode.Locked;
+        Cursor.visible = false;
+    }
+
+    private void FixedUpdate()
+    {
+        Movement();
+    }
+
+    private void Update()
+    {
+        MyInput();
+        CheckForWall();
+        HandleWallrunState();
+        Look();
+        HandleStamina();
+        HandleFOV();
+    }
+
+    private void MyInput()
+    {
+        x = Input.GetAxisRaw("Horizontal");
+        y = Input.GetAxisRaw("Vertical");
+        jumping = Input.GetButton("Jump");
+        crouching = Input.GetKey(KeyCode.LeftControl);
+
+        // Allow sprinting whenever holding Shift + W, grounded, not crouching, and not exhausted
+        bool wantsToSprint = Input.GetKey(KeyCode.LeftShift) && grounded && !crouching && y > 0;
+        sprinting = wantsToSprint && currentStamina > 0.5f && !exhausted;
+
+        if (Input.GetKeyDown(KeyCode.LeftControl)) StartCrouch();
+        if (Input.GetKeyUp(KeyCode.LeftControl)) StopCrouch();
+
+        if (Input.GetButtonDown("Jump") && isWallRunning)
+        {
+            WallJump();
+        }
+    }
+
+    // --- STAMINA ---
+
+    private void HandleStamina()
+    {
+        if (sprinting || isWallRunning)
+        {
+            currentStamina -= staminaDrainRate * Time.deltaTime;
+            regenTimer = regenDelay;
+
+            if (currentStamina <= 0f)
+            {
+                currentStamina = 0f;
+                exhausted = true;
+            }
+        }
+        else
+        {
+            if (regenTimer > 0f)
+            {
+                regenTimer -= Time.deltaTime;
+            }
+            else if (currentStamina < maxStamina)
+            {
+                currentStamina += staminaRegenRate * Time.deltaTime;
+
+                // Unlock sprinting again once stamina recharges past 25% (or full)
+                if (exhausted && currentStamina >= maxStamina * 0.25f)
+                {
+                    exhausted = false;
+                }
+
+                if (currentStamina >= maxStamina)
+                {
+                    currentStamina = maxStamina;
+                    exhausted = false;
+                }
+            }
+        }
+
+        if (staminaBar != null)
+        {
+            staminaBar.value = currentStamina;
+            float targetAlpha = (currentStamina < maxStamina - 0.1f) ? 1f : 0f;
+            staminaCanvasGroup.alpha = Mathf.MoveTowards(staminaCanvasGroup.alpha, targetAlpha, fadeSpeed * Time.deltaTime);
+        }
+    }
+
+    // --- CROUCH & SLIDE (COLLIDER-SAFE) ---
+
+    private void StartCrouch()
+    {
+        if (isWallRunning) StopWallrun();
+
+        if (playerCollider != null)
+        {
+            playerCollider.height = defaultColliderHeight * 0.5f;
+            playerCollider.center = new Vector3(
+                defaultColliderCenter.x,
+                defaultColliderCenter.y - (defaultColliderHeight * 0.25f) + 0.02f,
+                defaultColliderCenter.z
+            );
+        }
+
+        if (playerCam != null)
+        {
+            playerCam.localPosition = new Vector3(
+                defaultCamPos.x,
+                defaultCamPos.y - (defaultColliderHeight * 0.25f),
+                defaultCamPos.z
+            );
+        }
+
+        if (rb.linearVelocity.magnitude > maxSpeed * 0.8f && grounded)
+        {
+            isSliding = true;
+            rb.AddForce(orientation.transform.forward * slideForce);
+        }
+        else
+        {
+            isSliding = false;
+        }
+    }
+
+    private void StopCrouch()
+    {
+        isSliding = false;
+
+        if (playerCollider != null)
+        {
+            playerCollider.height = defaultColliderHeight;
+            playerCollider.center = defaultColliderCenter;
+        }
+
+        if (playerCam != null)
+        {
+            playerCam.localPosition = defaultCamPos;
+        }
+    }
+
+    // --- WALLRUNNING ---
+
+    private void CheckForWall()
+    {
+        isWallRight = Physics.Raycast(transform.position, orientation.right, out rightWallHit, wallCheckDistance, whatIsWall);
+        isWallLeft = Physics.Raycast(transform.position, -orientation.right, out leftWallHit, wallCheckDistance, whatIsWall);
+    }
+
+    private void HandleWallrunState()
+    {
+        if (wallJumpCooldown > 0)
+        {
+            wallJumpCooldown -= Time.deltaTime;
+            StopWallrun();
+            return;
+        }
+
+        if ((isWallLeft || isWallRight) && !grounded && y > 0 && !crouching && currentStamina > 0.5f && !exhausted)
+        {
+            if (!isWallRunning) StartWallrun();
+        }
+        else if (isWallRunning)
+        {
+            StopWallrun();
+        }
+    }
+
+    private void StartWallrun()
+    {
+        isWallRunning = true;
+        rb.useGravity = false;
+        rb.linearVelocity = new Vector3(rb.linearVelocity.x, 0f, rb.linearVelocity.z);
+    }
+
+    private void StopWallrun()
+    {
+        isWallRunning = false;
+        rb.useGravity = true;
+    }
+
+    private void WallrunMovement()
+    {
+        rb.useGravity = false;
+
+        Vector3 wallNormal = isWallRight ? rightWallHit.normal : leftWallHit.normal;
+        Vector3 wallForward = Vector3.Cross(wallNormal, transform.up);
+
+        if ((orientation.forward - wallForward).magnitude > (orientation.forward - -wallForward).magnitude)
+            wallForward = -wallForward;
+
+        rb.AddForce(wallForward * wallrunForce * Time.deltaTime);
+
+        if (!(isWallLeft && x > 0) && !(isWallRight && x < 0))
+            rb.AddForce(-wallNormal * 100f * Time.deltaTime);
+
+        Vector3 flatVel = new Vector3(rb.linearVelocity.x, 0f, rb.linearVelocity.z);
+        if (flatVel.magnitude > maxWallSpeed)
+        {
+            Vector3 clamped = flatVel.normalized * maxWallSpeed;
+            rb.linearVelocity = new Vector3(clamped.x, rb.linearVelocity.y, clamped.z);
+        }
+    }
+
+    private void WallJump()
+    {
+        StopWallrun();
+        wallJumpCooldown = 0.25f;
+
+        Vector3 wallNormal = isWallRight ? rightWallHit.normal : leftWallHit.normal;
+        Vector3 forceToApply = transform.up * wallJumpUpForce + wallNormal * wallJumpSideForce;
+
+        rb.linearVelocity = new Vector3(rb.linearVelocity.x, 0f, rb.linearVelocity.z);
+        rb.AddForce(forceToApply);
+    }
+
+    // --- CAMERA FOV & MOVEMENT ---
+
+private void HandleFOV()
+    {
+        if (cam == null) return;
+        float targetFOV = normalFOV;
+        if (isWallRunning) targetFOV = wallrunFOV;
+        else if (sprinting) targetFOV = sprintFOV;
+        cam.fieldOfView = Mathf.Lerp(cam.fieldOfView, targetFOV, Time.deltaTime * fovSpeed);
+    }
+    private void Movement()
+    {
+        if (isWallRunning)
+        {
+            WallrunMovement();
+            return;
+        }
+        rb.AddForce(Vector3.down * Time.deltaTime * 10f);
+        Vector2 mag = FindVelRelativeToLook();
+        float xMag = mag.x, yMag = mag.y;
+        float currentMoveSpeed = moveSpeed;
+        float currentMaxSpeed = maxSpeed;
+        if (sprinting)
+        {
+            currentMoveSpeed = sprintSpeed;
+            currentMaxSpeed = sprintMaxSpeed;
+        }
+        else if (crouching && !isSliding)
+        {
+            currentMoveSpeed = crouchSpeed;
+            currentMaxSpeed = crouchMaxSpeed;
+        }
+        CounterMovement(x, y, mag, currentMaxSpeed);
+        if (readyToJump && jumping) Jump();
+        // Reduced downward slide stick force so thin Plane floors never get pushed through
+        if (crouching && isSliding && grounded && readyToJump)
+        {
+            rb.AddForce(Vector3.down * Time.deltaTime * 150f);
+            if (rb.linearVelocity.magnitude < crouchMaxSpeed) isSliding = false;
+            return;
+        }
+        if (x > 0 && xMag > currentMaxSpeed) x = 0;
+        if (x < 0 && xMag < -currentMaxSpeed) x = 0;
+        if (y > 0 && yMag > currentMaxSpeed) y = 0;
+        if (y < 0 && yMag < -currentMaxSpeed) y = 0;
+        float multiplier = grounded ? 1f : 0.5f;
+        rb.AddForce(orientation.transform.forward * y * currentMoveSpeed * Time.deltaTime * multiplier);
+        rb.AddForce(orientation.transform.right * x * currentMoveSpeed * Time.deltaTime * multiplier);
+    }
+    private void Jump()
+    {
+        if (grounded && readyToJump)
+        {
+            readyToJump = false;
+            isSliding = false;
+            rb.AddForce(Vector3.up * jumpForce * 1.5f);
+            rb.AddForce(normalVector * jumpForce * 0.5f);
+            Vector3 vel = rb.linearVelocity;
+            if (rb.linearVelocity.y < 0.5f)
+                rb.linearVelocity = new Vector3(vel.x, 0f, vel.z);
+            else if (rb.linearVelocity.y > 0f)
+                rb.linearVelocity = new Vector3(vel.x, vel.y / 2f, vel.z);
+            Invoke(nameof(ResetJump), jumpCooldown);
+        }
+    }
+    private void ResetJump() => readyToJump = true;
+    private void Look()
+    {
+        float mouseX = Input.GetAxis("Mouse X") * sensitivity * Time.fixedDeltaTime * sensMultiplier;
+        float mouseY = Input.GetAxis("Mouse Y") * sensitivity * Time.fixedDeltaTime * sensMultiplier;
+        yRotation += mouseX;
+        xRotation -= mouseY;
+        xRotation = Mathf.Clamp(xRotation, -90f, 90f);
+        float targetTilt = 0f;
+        if (isWallRunning)
+        {
+            if (isWallRight) targetTilt = wallrunCameraTilt;
+            else if (isWallLeft) targetTilt = -wallrunCameraTilt;
+        }
+        currentTilt = Mathf.Lerp(currentTilt, targetTilt, Time.deltaTime * tiltSpeed);
+        playerCam.transform.localRotation = Quaternion.Euler(xRotation, yRotation, currentTilt);
+        orientation.transform.localRotation = Quaternion.Euler(0f, yRotation, 0f);
+    }
+    private void CounterMovement(float x, float y, Vector2 mag, float currentMaxSpeed)
+    {
+        if (!grounded || jumping) return;
+        if (crouching && isSliding)
+        {
+            rb.AddForce(moveSpeed * Time.deltaTime * -rb.linearVelocity.normalized * slideCounterMovement);
+            return;
+        }
+        if (Math.Abs(mag.x) > threshold && Math.Abs(x) < 0.05f || (mag.x < -threshold && x > 0) || (mag.x > threshold && x < 0))
+            rb.AddForce(moveSpeed * orientation.transform.right * Time.deltaTime * -mag.x * counterMovement);
+        if (Math.Abs(mag.y) > threshold && Math.Abs(y) < 0.05f || (mag.y < -threshold && y > 0) || (mag.y > threshold && y < 0))
+            rb.AddForce(moveSpeed * orientation.transform.forward * Time.deltaTime * -mag.y * counterMovement);
+        if (Mathf.Sqrt(Mathf.Pow(rb.linearVelocity.x, 2) + Mathf.Pow(rb.linearVelocity.z, 2)) > currentMaxSpeed)
+        {
+            float fallspeed = rb.linearVelocity.y;
+            Vector3 n = rb.linearVelocity.normalized * currentMaxSpeed;
+            rb.linearVelocity = new Vector3(n.x, fallspeed, n.z);
+        }
+    }
+    public Vector2 FindVelRelativeToLook()
+    {
+        float lookAngle = orientation.transform.eulerAngles.y;
+        float moveAngle = Mathf.Atan2(rb.linearVelocity.x, rb.linearVelocity.z) * Mathf.Rad2Deg;
+        float u = Mathf.DeltaAngle(lookAngle, moveAngle);
+        float v = 90f - u;
+        float magnitude = rb.linearVelocity.magnitude;
+        return new Vector2(magnitude * Mathf.Cos(v * Mathf.Deg2Rad), magnitude * Mathf.Cos(u * Mathf.Deg2Rad));
+    }
+    private bool IsFloor(Vector3 v) => Vector3.Angle(Vector3.up, v) < maxSlopeAngle;
+    private void OnCollisionStay(Collision other)
+    {
+        int layer = other.gameObject.layer;
+        if (whatIsGround != (whatIsGround | (1 << layer))) return;
+        for (int i = 0; i < other.contactCount; i++)
+        {
+            Vector3 normal = other.contacts[i].normal;
+            if (IsFloor(normal))
+            {
+                grounded = true;
+                cancellingGrounded = false;
+                normalVector = normal;
+                CancelInvoke(nameof(StopGrounded));
+            }
+        }
+        if (!cancellingGrounded)
+        {
+            cancellingGrounded = true;
+            Invoke(nameof(StopGrounded), Time.deltaTime * 3f);
+        }
+    }
+    private void StopGrounded() => grounded = false;
+}
